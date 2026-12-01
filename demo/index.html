@@ -1,0 +1,129 @@
+<!doctype html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>StromGedacht Card Demo</title>
+<style>
+  :root {
+    --primary-text-color: #141414; --secondary-text-color: #5e5e5e; --disabled-text-color: #9e9e9e;
+    --divider-color: #e3e3e3; --card-background-color: #fff; --secondary-background-color: #f3f4f6;
+    --primary-color: #03a9f4; --primary-background-color: #fafafa;
+  }
+  body.dark {
+    --primary-text-color: #e1e1e1; --secondary-text-color: #9b9b9b; --divider-color: #3a3a3a;
+    --card-background-color: #1c1c1c; --secondary-background-color: #282828; --primary-background-color: #111;
+  }
+  body { margin: 0; padding: 16px; background: var(--primary-background-color); font-family: Roboto, -apple-system, system-ui, sans-serif; }
+  .controls { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 16px; color: var(--primary-text-color); font-size: 14px; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(340px, 560px)); gap: 16px; }
+</style>
+</head>
+<body>
+<div class="controls">
+  <label>Szenario <select id="scenario">
+    <option value="real">Echte Daten</option>
+    <option value="super_green">Supergrün aktiv</option>
+    <option value="red">Rot kommt</option>
+    <option value="limited">PLZ ohne Prognose</option>
+  </select></label>
+  <label>Sprache <select id="lang"><option>de</option><option>en</option></select></label>
+  <label><input type="checkbox" id="dark"> Dark Mode</label>
+</div>
+<div class="grid">
+  <div id="slot1"></div>
+  <div id="slot2" style="max-width:380px"></div>
+</div>
+
+<script>
+  // minimal stand-in for HA's ha-card
+  customElements.define("ha-card", class extends HTMLElement {
+    constructor() {
+      super();
+      this.attachShadow({ mode: "open" }).innerHTML =
+        `<style>:host{display:block;background:var(--card-background-color);border-radius:12px;border:1px solid var(--divider-color);color:var(--primary-text-color)}</style><slot></slot>`;
+    }
+  });
+</script>
+<script src="data.js"></script>
+<script src="../stromgedacht-card.js"></script>
+<script>
+  const D = window.SG_DATA;
+  const DEVICE = "demo-device";
+  const iso = (ms) => new Date(ms).toISOString();
+
+  function buildStates(scenario) {
+    const states = {};
+    const t0 = new Date(D.series_t0).getTime();
+    for (const [id, s] of Object.entries(D.states)) states[id] = { entity_id: id, ...structuredClone(s) };
+    if (scenario !== "limited") {
+      for (const [id, vals] of Object.entries(D.series)) {
+        states[id] = {
+          entity_id: id, state: String(vals[7]), last_updated: D.states["sensor.stromgedacht_70173_status"].last_updated,
+          attributes: { unit_of_measurement: "MW", data_series: vals.map((v, i) => ({ dateTime: iso(t0 + i * 900000), value: v })) },
+        };
+      }
+    }
+    // shift synthetic scenarios to "now"
+    const now = Date.now();
+    const H = 3600000;
+    const st = states["sensor.stromgedacht_70173_status"];
+    if (scenario === "super_green") {
+      st.state = "super_green";
+      st.attributes.future_states = [
+        { from: iso(now), to: iso(now + 2.5 * H), state: -1 },
+        { from: iso(now + 2.5 * H), to: iso(now + 14 * H), state: 1 },
+        { from: iso(now + 14 * H), to: iso(now + 17 * H), state: 3 },
+        { from: iso(now + 17 * H), to: iso(now + 30 * H), state: 1 },
+        { from: iso(now + 30 * H), to: iso(now + 34 * H), state: -1 },
+        { from: iso(now + 34 * H), to: iso(now + 48 * H), state: 1 },
+      ];
+      states["sensor.stromgedacht_70173_nachstes_supergrun"].state = iso(now - 0.5 * H);
+      states["sensor.stromgedacht_70173_nachstes_supergrun"].attributes = { end: iso(now + 2.5 * H), state: "super_green" };
+      states["sensor.stromgedacht_70173_nachste_verbrauchsreduzierung"].state = iso(now + 14 * H);
+      states["sensor.stromgedacht_70173_nachste_verbrauchsreduzierung"].attributes = { end: iso(now + 17 * H), state: "orange" };
+    }
+    if (scenario === "red") {
+      st.state = "green";
+      st.attributes.future_states = [
+        { from: iso(now), to: iso(now + 5 * H), state: 1 },
+        { from: iso(now + 5 * H), to: iso(now + 7 * H), state: 3 },
+        { from: iso(now + 7 * H), to: iso(now + 9 * H), state: 4 },
+        { from: iso(now + 9 * H), to: iso(now + 48 * H), state: 1 },
+      ];
+      states["sensor.stromgedacht_70173_nachste_verbrauchsreduzierung"].state = iso(now + 5 * H);
+      states["sensor.stromgedacht_70173_nachste_verbrauchsreduzierung"].attributes = { end: iso(now + 9 * H), state: "orange" };
+    }
+    if (scenario === "limited") delete states["sensor.stromgedacht_70173_beste_verbrauchszeit"];
+    return states;
+  }
+
+  function buildHass(scenario, lang) {
+    const states = buildStates(scenario);
+    const entities = {};
+    for (const [id, tk] of Object.entries(D.registry)) {
+      if (!states[id]) continue;
+      entities[id] = { entity_id: id, device_id: DEVICE, platform: "stromgedacht", translation_key: tk };
+    }
+    return { states, entities, language: lang, locale: { language: lang, time_zone: "server" }, config: { time_zone: D.time_zone } };
+  }
+
+  const card1 = document.createElement("stromgedacht-card");
+  const card2 = document.createElement("stromgedacht-card");
+  card1.setConfig({ device_id: DEVICE });
+  card2.setConfig({ device_id: DEVICE, title: "Netz-Ampel kompakt", show_chart: false });
+  document.getElementById("slot1").appendChild(card1);
+  document.getElementById("slot2").appendChild(card2);
+
+  function update() {
+    const hass = buildHass(document.getElementById("scenario").value, document.getElementById("lang").value);
+    card1.hass = hass;
+    card2.hass = hass;
+    document.body.classList.toggle("dark", document.getElementById("dark").checked);
+  }
+  document.querySelectorAll("select, input").forEach((el) => el.addEventListener("change", update));
+  window.addEventListener("hass-more-info", (e) => console.log("more-info", e.detail.entityId));
+  update();
+</script>
+</body>
+</html>
